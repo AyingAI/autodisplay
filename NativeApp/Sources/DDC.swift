@@ -69,9 +69,10 @@ final class DisplayDDC {
         bytes.reduce(seed, ^)
     }
 
-    private func queryBrightness(_ service: CFTypeRef) throws -> Int {
+    private func queryVCP(_ service: CFTypeRef, code: UInt8, expectedMax: Int,
+                          validRange: ClosedRange<Int>, errorMessage: String) throws -> Int {
         for _ in 0..<3 {
-            var request: [UInt8] = [0x82, 0x01, 0x10]
+            var request: [UInt8] = [0x82, 0x01, code]
             request.append(checksum(request, seed: 0x3f))
             var writeOK = true
             for _ in 0..<2 {
@@ -88,42 +89,123 @@ final class DisplayDDC {
                 avRead(service, 0x37, 0x51, $0.baseAddress!, UInt32($0.count))
             }
             guard result == 0, reply[0] == 0x6e, reply[1] == 0x88,
-                  reply[2] == 0x02, reply[3] == 0, reply[4] == 0x10,
+                  reply[2] == 0x02, reply[3] == 0, reply[4] == code,
                   checksum(reply, seed: 0x50) == 0 else { continue }
             let maximum = Int(reply[6]) * 256 + Int(reply[7])
             let value = Int(reply[8]) * 256 + Int(reply[9])
-            guard maximum == 100, (0...100).contains(value) else { continue }
+            guard maximum == expectedMax, validRange.contains(value) else { continue }
             return value
         }
-        throw DisplayError.unavailable("显示器没有返回有效的亮度值")
+        throw DisplayError.unavailable(errorMessage)
+    }
+
+    private func writeVCP(_ service: CFTypeRef, code: UInt8, value: Int, expectedMax: Int,
+                          validRange: ClosedRange<Int>, writeError: String, confirmError: String) throws {
+        var request: [UInt8] = [0x84, 0x03, code, UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
+        request.append(checksum(request, seed: 0x3f))
+        for _ in 0..<2 {
+            usleep(30_000)
+            let result = request.withUnsafeMutableBytes {
+                avWrite(service, 0x37, 0x51, $0.baseAddress!, UInt32($0.count))
+            }
+            guard result == 0 else {
+                throw DisplayError.unavailable(writeError)
+            }
+        }
+        usleep(150_000)
+        guard try queryVCP(service, code: code, expectedMax: expectedMax, validRange: validRange,
+                           errorMessage: confirmError) == value else {
+            throw DisplayError.unavailable(confirmError)
+        }
     }
 
     func brightness() throws -> Int {
-        try withService { try queryBrightness($0) }
+        try withService {
+            try queryVCP($0, code: 0x10, expectedMax: 100, validRange: 0...100,
+                         errorMessage: "显示器没有返回有效的亮度值")
+        }
     }
 
-    // This is the only hardware-setting write in the application: VCP 0x10.
+    // The only hardware-setting writes in the application are VCP 0x10 (brightness),
+    // VCP 0x62 (audio speaker volume), and VCP 0x8D (audio mute).
     // There are no HDR, preset, timing, input, reset or power setters.
     func setBrightness(_ value: Int) throws {
         guard (0...100).contains(value) else {
             throw DisplayError.unavailable("亮度值超出范围")
         }
         try withService { service in
-            var request: [UInt8] = [0x84, 0x03, 0x10, 0, UInt8(value)]
-            request.append(checksum(request, seed: 0x3f))
-            for _ in 0..<2 {
-                usleep(30_000)
-                let result = request.withUnsafeMutableBytes {
-                    avWrite(service, 0x37, 0x51, $0.baseAddress!, UInt32($0.count))
-                }
-                guard result == 0 else {
-                    throw DisplayError.unavailable("亮度指令发送失败")
-                }
+            try writeVCP(service, code: 0x10, value: value, expectedMax: 100, validRange: 0...100,
+                         writeError: "亮度指令发送失败", confirmError: "亮度指令尚未得到显示器确认")
+        }
+    }
+
+    private func queryVolume(_ service: CFTypeRef) throws -> Int {
+        try queryVCP(service, code: 0x62, expectedMax: 100, validRange: 0...100,
+                     errorMessage: "显示器没有返回有效的音量值")
+    }
+
+    private func queryMuteRaw(_ service: CFTypeRef) throws -> Int {
+        try queryVCP(service, code: 0x8D, expectedMax: 2, validRange: 1...2,
+                     errorMessage: "显示器没有返回有效的静音状态")
+    }
+
+    func volumeState() throws -> VolumeState {
+        try withService { service in
+            let level = try queryVolume(service)
+            let muted = try queryMuteRaw(service) == 1
+            return VolumeState(level: level, muted: muted)
+        }
+    }
+
+    func setVolume(_ value: Int) throws {
+        guard (0...100).contains(value) else {
+            throw DisplayError.unavailable("音量值超出范围")
+        }
+        try withService { service in
+            try writeVCP(service, code: 0x62, value: value, expectedMax: 100, validRange: 0...100,
+                         writeError: "音量指令发送失败", confirmError: "音量指令尚未得到显示器确认")
+        }
+    }
+
+    func setMuted(_ muted: Bool) throws {
+        let raw = muted ? 1 : 2
+        try withService { service in
+            try writeVCP(service, code: 0x8D, value: raw, expectedMax: 2, validRange: 1...2,
+                         writeError: "静音指令发送失败", confirmError: "静音指令尚未得到显示器确认")
+        }
+    }
+
+    func applyVolume(level: Int?, muted: Bool?) throws -> VolumeState {
+        if let level, !(0...100).contains(level) {
+            throw DisplayError.unavailable("音量值超出范围")
+        }
+        return try withService { service in
+            // Write volume before mute=true because LS27A600U auto-unmutes (0x8D -> 2)
+            // whenever VCP 0x62 is written.
+            if let level {
+                try writeVCP(service, code: 0x62, value: level, expectedMax: 100, validRange: 0...100,
+                             writeError: "音量指令发送失败", confirmError: "音量指令尚未得到显示器确认")
             }
-            usleep(150_000)
-            guard try queryBrightness(service) == value else {
-                throw DisplayError.unavailable("亮度指令尚未得到显示器确认")
+            let confirmedMuted: Bool
+            if let muted {
+                let targetRaw = muted ? 1 : 2
+                if !muted, level != nil, (try? queryMuteRaw(service)) == 2 {
+                    confirmedMuted = false
+                } else {
+                    try writeVCP(service, code: 0x8D, value: targetRaw, expectedMax: 2, validRange: 1...2,
+                                 writeError: "静音指令发送失败", confirmError: "静音指令尚未得到显示器确认")
+                    confirmedMuted = muted
+                }
+            } else {
+                confirmedMuted = try queryMuteRaw(service) == 1
             }
+            let confirmedLevel: Int
+            if let level {
+                confirmedLevel = level
+            } else {
+                confirmedLevel = try queryVolume(service)
+            }
+            return VolumeState(level: confirmedLevel, muted: confirmedMuted)
         }
     }
 }

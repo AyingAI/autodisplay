@@ -7,9 +7,15 @@ struct BrowserPairing: Codable {
     let token: String
 }
 
-final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AutoDisplayApp: NSObject, NSApplicationDelegate {
     private let defaults = UserDefaults.standard
     private let brightness = BrightnessController(display: DisplayDDC(), defaults: .standard)
+    private let volume = VolumeController(display: DisplayDDC())
+    private let audioMonitor = AudioOutputMonitor()
+    private let mediaKeyTap = MediaKeyTap()
+    private let volumeHUD = VolumeHUD()
+    private let controlPanel = DisplayControlPanel()
+    private var popoverController: DisplayPopoverController { controlPanel.controller }
     private let hardwareQueue = DispatchQueue(label: "local.autodisplay.hardware")
     private var statusItem: NSStatusItem!
     private var timer: Timer?
@@ -24,9 +30,13 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var applying = false
     private var automation = BrightnessAutomation()
     private var pendingManualBrightness: Int?
-    private var brightnessSlider: NSSlider?
-    private var brightnessLabel: NSTextField?
-    private var brightnessStatusItem: NSMenuItem?
+    private var volumeSession = VolumeSessionState()
+    private var volumeDebounceTimer: Timer?
+    private var volumeKeysEnabled = true
+    private var isTargetAudioOutput = false
+    private var targetAudioDeviceName: String?
+    private var accessibilityGranted = false
+    private var volumeError: String?
     private var terminating = false
     private var desiredMovie = false
     private var lastCandidate = false
@@ -36,21 +46,42 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var bridgeError: String?
     private var signalSources: [DispatchSourceSignal] = []
     private var tickCount = 0
-    private var menuIsOpen = false
+    private var outsideClickMonitor: Any?
+    private var escapeKeyMonitor: Any?
+    private var isShowingMoreMenu = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSLog("AutoDisplay menu bar starting")
         NSApp.setActivationPolicy(.accessory)
         enabled = defaults.object(forKey: "enabled") as? Bool ?? true
+        volumeKeysEnabled = defaults.object(forKey: "volumeKeysEnabled") as? Bool ?? true
         dailyBrightness = brightness.dailyBrightness
         if let data = defaults.data(forKey: "browserPairings"),
            let saved = try? JSONDecoder().decode([String: BrowserPairing].self, from: data) { pairings = saved }
+        refreshAudioOutput(notify: false)
+        audioMonitor.onChange = { [weak self] info, isTarget in
+            self?.updateAudioOutput(info: info, isTarget: isTarget)
+        }
+        audioMonitor.start()
+        mediaKeyTap.shouldIntercept = { [weak self] in
+            guard let self else { return false }
+            return self.volumeKeysEnabled && self.isTargetAudioOutput &&
+                !self.automation.suspended && !self.terminating && TargetDisplay.connected() != nil
+        }
+        mediaKeyTap.onVolumeKey = { [weak self] key, fine in
+            self?.handleMediaKey(key, fine: fine)
+        }
+        syncMediaKeyTap()
+        setupPopover()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: "AutoDisplay")
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(statusItemClicked(_:))
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         let extensionID = ((try? String(contentsOf: Bundle.main.url(forResource: "extension-id", withExtension: "txt")!)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         bridge = BrowserBridge(extensionID: extensionID)
         bridge.onRequest = { [weak self] request in self?.handle(request) ?? .json(["error": "正在退出"], status: 503) }
-        bridge.onStatus = { [weak self] error in self?.bridgeError = error; self?.refreshMenu() }
+        bridge.onStatus = { [weak self] error in self?.bridgeError = error; self?.refreshUI() }
         bridge.start()
         for signum in [SIGTERM, SIGINT] {
             signal(signum, SIG_IGN)
@@ -73,7 +104,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             workspaceNotifications.addObserver(self, selector: #selector(woke), name: name, object: nil)
         }
-        refreshMenu()
+        refreshUI()
         prepareHardware()
     }
 
@@ -83,6 +114,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let forceRestore = automation.restoringAfterWake
         hardwareQueue.async {
             let result = Result { try self.brightness.prepare(forceRestore: forceRestore) }
+            let volResult = Result { try self.volume.readCurrent() }
             DispatchQueue.main.async {
                 self.applying = false
                 switch result {
@@ -94,7 +126,14 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if generation == self.automation.generation { self.retryAfter = .distantPast }
                 case .failure(let error): self.hardwareError = error.localizedDescription; self.retryAfter = Date().addingTimeInterval(10)
                 }
-                self.refreshMenu()
+                switch volResult {
+                case .success(let vol):
+                    self.volumeSession.recordExternalRead(vol)
+                    self.volumeError = nil
+                case .failure(let error):
+                    self.volumeError = error.localizedDescription
+                }
+                self.refreshUI()
                 self.tick()
             }
         }
@@ -102,6 +141,10 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func sleeping() {
         automation.sleep()
+        controlPanel.close(animated: false)
+        volumeDebounceTimer?.invalidate()
+        volumeDebounceTimer = nil
+        volumeHUD.hide()
         resetVideoActivity()
     }
 
@@ -127,8 +170,8 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var candidate = false
         if enabled, let target = TargetDisplay.connected(),
            let app = NSWorkspace.shared.frontmostApplication {
-            if app.bundleIdentifier == Bundle.main.bundleIdentifier {
-                candidate = desiredMovie // Do not flash while the user opens this menu.
+            if app.bundleIdentifier == Bundle.main.bundleIdentifier || controlPanel.isVisible {
+                candidate = desiredMovie // Do not flash while the user opens this panel.
             } else {
                 candidate = VideoActivity.isMovie(frontmost: app.bundleIdentifier ?? "",
                     fullscreenOnTarget: VideoActivity.fullscreenWindow(pid: app.processIdentifier, target: target.bounds),
@@ -153,14 +196,19 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         tickCount += 1
-        if tickCount % 4 == 0 { refreshMenu() }
+        if tickCount % 3 == 0 {
+            let tapChanged = syncMediaKeyTap()
+            let audioChanged = refreshAudioOutput(notify: false)
+            if tapChanged || audioChanged { refreshUI() }
+        }
+        if tickCount % 4 == 0 { refreshUI() }
     }
 
     private func apply(movie targetMovie: Bool) {
         guard !applying, !terminating else { return }
         applying = true
         let generation = automation.generation
-        refreshMenu()
+        refreshUI()
         hardwareQueue.async {
             let result = Result { try self.brightness.applyMovie(targetMovie) }
             let savedDaily = self.brightness.dailyBrightness
@@ -177,7 +225,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.hardwareError = error.localizedDescription
                     self.retryAfter = Date().addingTimeInterval(10)
                 }
-                self.refreshMenu()
+                self.refreshUI()
                 self.tick()
             }
         }
@@ -188,7 +236,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingManualBrightness = nil
         applying = true
         let generation = automation.generation
-        refreshMenu()
+        refreshUI()
         hardwareQueue.async {
             let result = Result { try self.brightness.setManualBrightness(value) }
             let daily = self.brightness.dailyBrightness
@@ -206,110 +254,212 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.hardwareError = error.localizedDescription
                     self.retryAfter = Date().addingTimeInterval(10)
                 }
-                self.refreshMenu()
+                self.refreshUI()
                 self.tick()
             }
         }
     }
 
-    private func refreshMenu() {
+    private func setupPopover() {
+        controlPanel.onClose = { [weak self] in
+            self?.removePopoverMonitors()
+        }
+
+        popoverController.onBrightnessCommit = { [weak self] val in
+            self?.requestManualBrightness(val)
+        }
+        popoverController.onRestoreBrightness = { [weak self] in
+            self?.restoreDaily()
+        }
+        popoverController.onVolumeCommit = { [weak self] val in
+            self?.applyVolumeCommand(.setLevel(val), showHUD: false, debounce: 0)
+        }
+        popoverController.onToggleMute = { [weak self] in
+            self?.toggleMute()
+        }
+        popoverController.onToggleAutoBrightness = { [weak self] in
+            self?.toggleEnabled()
+        }
+        popoverController.onToggleVolumeKeys = { [weak self] in
+            self?.toggleVolumeKeys()
+        }
+        popoverController.onRequestAccessibility = { [weak self] in
+            self?.controlPanel.close()
+            self?.requestAccessibility()
+        }
+        popoverController.onShowMoreMenu = { [weak self] sourceView in
+            guard let self else { return }
+            self.isShowingMoreMenu = true
+            let menu = self.buildMoreMenu(includeQuit: false)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: sourceView)
+            self.isShowingMoreMenu = false
+        }
+        popoverController.onQuit = { [weak self] in
+            self?.controlPanel.close(animated: false)
+            self?.quit()
+        }
+    }
+
+    private func makePopoverSnapshot() -> PopoverSnapshot {
+        let vol = effectiveVolumeState()
+        let activeKeys = volumeKeysEnabled && accessibilityGranted && mediaKeyTap.isRunning &&
+            isTargetAudioOutput && !automation.suspended
+        return PopoverSnapshot(
+            displayConnected: TargetDisplay.connected() != nil,
+            suspended: automation.suspended,
+            enabled: enabled,
+            movie: movie,
+            applying: applying,
+            manualOverride: automation.manualOverride,
+            brightness: pendingManualBrightness ?? currentBrightness,
+            dailyBrightness: dailyBrightness,
+            volume: vol?.level,
+            muted: vol?.muted ?? false,
+            volumeKeysEnabled: volumeKeysEnabled,
+            volumeKeysActive: activeKeys,
+            accessibilityGranted: accessibilityGranted,
+            isTargetAudioOutput: isTargetAudioOutput,
+            targetAudioDeviceName: targetAudioDeviceName,
+            hardwareError: hardwareError,
+            volumeError: volumeError,
+            bridgeError: bridgeError
+        )
+    }
+
+    private func refreshUI() {
         guard statusItem != nil else { return }
-        let status = automation.suspended ? "屏幕已休眠" : applying ? "正在调整亮度…" :
-            hardwareError != nil ? "亮度调整失败，将自动重试" : movie ? "观影 · 100%" :
-            "\(automation.manualOverride ? "手动" : "日常") · \(currentBrightness ?? dailyBrightness)%"
-        if menuIsOpen {
-            brightnessStatusItem?.title = status
-            brightnessStatusItem?.toolTip = hardwareError
+        if controlPanel.isVisible {
+            controlPanel.update(snapshot: makePopoverSnapshot())
+        }
+        statusItem.button?.toolTip = "AutoDisplay · \(movie ? "观影亮度" : "日常亮度")"
+        statusItem.button?.image = NSImage(
+            systemSymbolName: hardwareError == nil ? (movie ? "sun.max.fill" : "sun.max") : "sun.max.trianglebadge.exclamationmark",
+            accessibilityDescription: "AutoDisplay"
+        )
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            if controlPanel.isVisible { controlPanel.close(animated: false) }
+            let menu = buildMoreMenu(includeQuit: true)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: sender)
             return
         }
+        if controlPanel.isVisible {
+            controlPanel.close()
+        } else {
+            showPopover(from: sender)
+        }
+    }
+
+    private func showPopover(from button: NSStatusBarButton) {
+        _ = syncMediaKeyTap()
+        _ = refreshAudioOutput(notify: false)
+        controlPanel.show(below: button, snapshot: makePopoverSnapshot())
+
+        removePopoverMonitors()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, self.controlPanel.isVisible, !self.isShowingMoreMenu else { return }
+            self.controlPanel.close()
+        }
+        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.controlPanel.isVisible, event.keyCode == 53 else { return event }
+            self.controlPanel.close()
+            return nil
+        }
+
+        guard !automation.suspended else { return }
+        let readBrightness = !applying
+        let readVolume = !volumeSession.isApplying && !volumeSession.hasPendingWork
+        guard readBrightness || readVolume else { return }
+        hardwareQueue.async {
+            let bValue = readBrightness ? (try? self.brightness.currentBrightness()) : nil
+            let vState = readVolume ? (try? self.volume.readCurrent()) : nil
+            DispatchQueue.main.async {
+                if let value = bValue, !self.applying, self.pendingManualBrightness == nil {
+                    self.currentBrightness = value
+                }
+                if let vol = vState {
+                    self.volumeSession.recordExternalRead(vol)
+                    self.volumeError = nil
+                }
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func removePopoverMonitors() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if let monitor = escapeKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            escapeKeyMonitor = nil
+        }
+    }
+
+    private func buildMoreMenu(includeQuit: Bool) -> NSMenu {
         let menu = NSMenu()
-        menu.delegate = self
-        func line(_ title: String) { let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item) }
-        let statusLine = NSMenuItem(title: status, action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
-        brightnessStatusItem = statusLine
-        if let error = hardwareError { line(error) }
-        let toggle = NSMenuItem(title: "自动调整亮度", action: #selector(toggleEnabled), keyEquivalent: "")
-        toggle.target = self; toggle.state = enabled ? .on : .off; menu.addItem(toggle)
-        menu.addItem(.separator())
-        let value = pendingManualBrightness ?? currentBrightness ?? dailyBrightness
-        let control = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 66))
-        let label = NSTextField(labelWithString: "手动亮度：\(value)%")
-        label.frame = NSRect(x: 18, y: 39, width: 224, height: 18)
-        control.addSubview(label)
-        brightnessLabel = label
-        let slider = NSSlider(value: Double(value), minValue: 0, maxValue: 100,
-                              target: self, action: #selector(adjustBrightness(_:)))
-        slider.frame = NSRect(x: 18, y: 10, width: 224, height: 24)
-        slider.isContinuous = false // Write on release, without flooding DDC while dragging.
-        slider.isEnabled = !automation.suspended
-        slider.setAccessibilityLabel("显示器亮度")
-        control.addSubview(slider)
-        brightnessSlider = slider
-        let sliderItem = NSMenuItem()
-        sliderItem.view = control
-        menu.addItem(sliderItem)
+        func info(_ title: String) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
         let restore = NSMenuItem(title: "恢复日常亮度（\(dailyBrightness)%）", action: #selector(restoreDaily), keyEquivalent: "")
         restore.target = self
         restore.isEnabled = !automation.suspended
         menu.addItem(restore)
-        if automation.manualOverride { line("手动优先，退出本次全屏后恢复自动") }
-        menu.addItem(.separator())
-        line("观影亮度：100%")
-        line("恢复亮度：\(dailyBrightness)%")
+
         let remember = NSMenuItem(title: "记住当前日常亮度", action: #selector(rememberDaily), keyEquivalent: "")
         remember.target = self
         remember.isEnabled = !movie && !applying && !automation.suspended && !automation.needsRecovery &&
             !defaults.bool(forKey: "restorePending") && pendingManualBrightness == nil
         menu.addItem(remember)
+
+        info("观影目标亮度：100%")
         menu.addItem(.separator())
-        line("IINA：自动检测全屏窗口")
+
+        info("IINA：自动检测全屏窗口")
         for browser in [VideoApps.chrome, VideoApps.dia] {
             let active = pulses.values.contains { $0.browser == browser && Date().timeIntervalSince($0.receivedAt) < 6 }
             let paired = pairings.values.contains { $0.browser == browser }
-            line("\(VideoApps.name(browser))：\(active ? "已连接" : paired ? "等待网页视频信号" : "未连接扩展")")
+            info("\(VideoApps.name(browser))：\(active ? "已连接" : paired ? "等待网页视频信号" : "未连接扩展")")
             let connect = NSMenuItem(title: "连接 \(VideoApps.name(browser))…", action: #selector(connectBrowser(_:)), keyEquivalent: "")
-            connect.target = self; connect.representedObject = browser; menu.addItem(connect)
+            connect.target = self
+            connect.representedObject = browser
+            menu.addItem(connect)
         }
-        if let error = bridgeError { line(error) }
         let folder = NSMenuItem(title: "浏览器扩展文件夹…", action: #selector(showExtension), keyEquivalent: "")
-        folder.target = self; menu.addItem(folder)
-        let help = NSMenuItem(title: "使用说明…", action: #selector(showHelp), keyEquivalent: "")
-        help.target = self; menu.addItem(help)
+        folder.target = self
+        menu.addItem(folder)
+
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出并恢复日常亮度", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self; menu.addItem(quit)
-        statusItem.menu = menu
-        statusItem.button?.toolTip = "AutoDisplay · \(movie ? "观影亮度" : "日常亮度")"
-        statusItem.button?.image = NSImage(systemSymbolName: hardwareError == nil ? (movie ? "sun.max.fill" : "sun.max") : "sun.max.trianglebadge.exclamationmark", accessibilityDescription: "AutoDisplay")
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        menuIsOpen = true
-        guard !applying, !automation.suspended else { return }
-        hardwareQueue.async {
-            guard let value = try? self.brightness.currentBrightness() else { return }
-            DispatchQueue.main.async {
-                guard !self.applying, self.pendingManualBrightness == nil else { return }
-                self.currentBrightness = value
-                self.brightnessSlider?.integerValue = value
-                self.brightnessLabel?.stringValue = "手动亮度：\(value)%"
-                self.refreshMenu()
-            }
+        if accessibilityGranted {
+            info("辅助功能权限：已开启")
+        } else {
+            let grant = NSMenuItem(title: "开启辅助功能权限…", action: #selector(requestAccessibility), keyEquivalent: "")
+            grant.target = self
+            menu.addItem(grant)
         }
-    }
+        let help = NSMenuItem(title: "使用说明…", action: #selector(showHelp), keyEquivalent: "")
+        help.target = self
+        menu.addItem(help)
 
-    func menuDidClose(_ menu: NSMenu) { menuIsOpen = false; refreshMenu() }
+        if includeQuit {
+            menu.addItem(.separator())
+            let quitItem = NSMenuItem(title: "退出并恢复日常亮度", action: #selector(quit), keyEquivalent: "q")
+            quitItem.target = self
+            menu.addItem(quitItem)
+        }
+        return menu
+    }
 
     @objc private func toggleEnabled() {
         enabled.toggle(); defaults.set(enabled, forKey: "enabled")
         automation.resumeAutomaticControl()
-        retryAfter = .distantPast; tick(); refreshMenu()
-    }
-
-    @objc private func adjustBrightness(_ sender: NSSlider) {
-        requestManualBrightness(sender.integerValue)
+        retryAfter = .distantPast; tick(); refreshUI()
     }
 
     @objc private func restoreDaily() { requestManualBrightness(dailyBrightness) }
@@ -318,17 +468,16 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !terminating, !automation.suspended else { return }
         automation.takeManualControl()
         pendingManualBrightness = value
-        brightnessSlider?.integerValue = value
-        brightnessLabel?.stringValue = "手动亮度：\(value)%"
         retryAfter = .distantPast
         tick()
-        refreshMenu()
+        refreshUI()
     }
 
     @objc private func rememberDaily() {
         guard !movie, !applying, !automation.suspended, !automation.needsRecovery,
               !defaults.bool(forKey: "restorePending"), pendingManualBrightness == nil else { return }
         applying = true
+        refreshUI()
         hardwareQueue.async {
             let result = Result { try self.brightness.rememberDaily() }
             DispatchQueue.main.async {
@@ -339,7 +488,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.hardwareError = nil
                 case .failure(let error): self.hardwareError = error.localizedDescription
                 }
-                self.refreshMenu()
+                self.refreshUI()
                 self.tick()
             }
         }
@@ -348,6 +497,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func connectBrowser(_ sender: NSMenuItem) {
         guard let browser = sender.representedObject as? String,
               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser), bridgeError == nil else { return }
+        if controlPanel.isVisible { controlPanel.close(animated: false) }
         pendingPair = (browser, Date().addingTimeInterval(90))
         let name = browser == VideoApps.chrome ? "chrome" : "dia"
         let url = URL(string: "http://127.0.0.1:\(BrowserBridge.port)/pair?browser=\(name)")!
@@ -355,14 +505,135 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showExtension() {
+        if controlPanel.isVisible { controlPanel.close(animated: false) }
         if let url = Bundle.main.resourceURL?.appendingPathComponent("BrowserExtension") {
             NSWorkspace.shared.open(url)
         }
     }
     @objc private func showHelp() {
+        if controlPanel.isVisible { controlPanel.close(animated: false) }
         if let url = Bundle.main.url(forResource: "使用说明", withExtension: "html") { NSWorkspace.shared.open(url) }
     }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    // MARK: - Volume Control
+
+    private func effectiveVolumeState() -> VolumeState? {
+        volumeSession.effective
+    }
+
+    @discardableResult
+    private func refreshAudioOutput(notify: Bool) -> Bool {
+        let info = audioMonitor.currentDefaultOutput()
+        let isTarget = info.map(AudioOutputMonitor.isTargetMonitorAudio) ?? false
+        return updateAudioOutput(info: info, isTarget: isTarget, notify: notify)
+    }
+
+    @discardableResult
+    private func updateAudioOutput(info: AudioDeviceInfo?, isTarget: Bool, notify: Bool = true) -> Bool {
+        let newName = info?.name
+        let changed = isTarget != isTargetAudioOutput || newName != targetAudioDeviceName
+        isTargetAudioOutput = isTarget
+        targetAudioDeviceName = newName
+        if notify && changed { refreshUI() }
+        return changed
+    }
+
+    @discardableResult
+    private func syncMediaKeyTap() -> Bool {
+        let trusted = MediaKeyTap.isAccessibilityTrusted
+        let wasRunning = mediaKeyTap.isRunning
+        let trustChanged = trusted != accessibilityGranted
+        accessibilityGranted = trusted
+        if volumeKeysEnabled && trusted {
+            _ = mediaKeyTap.start()
+        } else {
+            mediaKeyTap.stop()
+        }
+        return trustChanged || (wasRunning != mediaKeyTap.isRunning)
+    }
+
+    @objc private func toggleMute() {
+        applyVolumeCommand(.toggleMute, showHUD: false, debounce: 0)
+    }
+
+    @objc private func toggleVolumeKeys() {
+        volumeKeysEnabled.toggle()
+        defaults.set(volumeKeysEnabled, forKey: "volumeKeysEnabled")
+        _ = syncMediaKeyTap()
+        refreshUI()
+    }
+
+    @objc private func requestAccessibility() {
+        MediaKeyTap.requestAccessibilityPermission()
+    }
+
+    private func handleMediaKey(_ key: MediaVolumeKey, fine: Bool) {
+        let step = fine ? VolumeLogic.fineStep : VolumeLogic.defaultStep
+        let cmd: VolumeCommand
+        switch key {
+        case .volumeUp: cmd = .stepUp(step)
+        case .volumeDown: cmd = .stepDown(step)
+        case .mute: cmd = .toggleMute
+        }
+        applyVolumeCommand(cmd, showHUD: true, debounce: 0.06)
+    }
+
+    private func applyVolumeCommand(_ command: VolumeCommand, showHUD: Bool, debounce: TimeInterval) {
+        guard !terminating, !automation.suspended else { return }
+        if let nextState = volumeSession.enqueue(command) {
+            refreshUI()
+            if showHUD {
+                volumeHUD.show(state: nextState, targetDisplayID: TargetDisplay.connected()?.id)
+            }
+            scheduleVolumeWrite(delay: debounce)
+        } else {
+            scheduleVolumeWrite(delay: debounce)
+        }
+    }
+
+    private func scheduleVolumeWrite(delay: TimeInterval) {
+        volumeDebounceTimer?.invalidate()
+        volumeDebounceTimer = nil
+        if delay <= 0 {
+            flushPendingVolume()
+        } else {
+            volumeDebounceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                self?.flushPendingVolume()
+            }
+        }
+    }
+
+    private func flushPendingVolume() {
+        guard !terminating, !automation.suspended,
+              let work = volumeSession.takeNextWork() else { return }
+        hardwareQueue.async {
+            let result: Result<VolumeState, Error>
+            switch work {
+            case .target(let target):
+                result = Result { try self.volume.apply(target: target) }
+            case .commands(let cmds):
+                result = Result { try self.volume.readAndApply(commands: cmds) }
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let confirmed):
+                    self.volumeSession.completeWork(confirmed: confirmed)
+                    self.volumeError = nil
+                    if case .commands = work, !self.volumeSession.hasPendingWork, !self.controlPanel.isVisible {
+                        self.volumeHUD.show(state: confirmed, targetDisplayID: TargetDisplay.connected()?.id)
+                    }
+                case .failure(let error):
+                    self.volumeSession.completeWork(confirmed: nil)
+                    self.volumeError = error.localizedDescription
+                }
+                self.refreshUI()
+                if self.volumeSession.hasPendingWork {
+                    self.flushPendingVolume()
+                }
+            }
+        }
+    }
 
     private func handle(_ request: HTTPRequest) -> HTTPResponse {
         if request.method == "GET", request.path == "/health" {
@@ -370,6 +641,12 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           "movie": movie, "applying": applying,
                           "suspended": automation.suspended, "manualOverride": automation.manualOverride,
                           "brightness": currentBrightness ?? -1, "dailyBrightness": dailyBrightness,
+                          "volume": volumeSession.effective?.level ?? -1, "muted": volumeSession.effective?.muted ?? false,
+                          "volumeKeysEnabled": volumeKeysEnabled,
+                          "volumeKeysActive": volumeKeysEnabled && accessibilityGranted && mediaKeyTap.isRunning && isTargetAudioOutput && !automation.suspended,
+                          "accessibilityGranted": accessibilityGranted,
+                          "targetAudioOutput": isTargetAudioOutput,
+                          "volumeError": volumeError ?? "",
                           "displayConnected": TargetDisplay.connected() != nil,
                           "hardwareError": hardwareError ?? "", "bridgeError": bridgeError ?? ""])
         }
@@ -393,7 +670,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let token = Data(bytes).base64EncodedString()
             pairings[client] = BrowserPairing(browser: browser, token: token)
             defaults.set(try? JSONEncoder().encode(pairings), forKey: "browserPairings")
-            pendingPair = nil; refreshMenu()
+            pendingPair = nil; refreshUI()
             return .json(["token": token, "browser": browser])
         }
         guard request.path == "/state",
@@ -412,6 +689,11 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
         terminating = true; timer?.invalidate(); bridge.stop()
+        removePopoverMonitors()
+        if controlPanel.isVisible { controlPanel.close(animated: false) }
+        mediaKeyTap.stop(); audioMonitor.stop()
+        volumeDebounceTimer?.invalidate(); volumeDebounceTimer = nil
+        volumeHUD.hide()
         let manualValue = pendingManualBrightness
         // The serial queue also waits for an in-flight movie write before restoring.
         hardwareQueue.async {

@@ -6,6 +6,7 @@ mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources" "$task_root/.
 swiftc -swift-version 5 -O -target arm64-apple-macos13.0 \
   -module-cache-path "$task_root/.build/module-cache" \
   -framework AppKit -framework IOKit -framework Network -framework Security \
+  -framework CoreAudio -framework AudioToolbox -framework ApplicationServices \
   "$task_root"/NativeApp/Sources/*.swift -o "$app_path/Contents/MacOS/AutoDisplay"
 cp "$task_root/NativeApp/Resources/extension-id.txt" "$app_path/Contents/Resources/extension-id.txt"
 cp "$task_root/NativeApp/Resources/使用说明.html" "$app_path/Contents/Resources/使用说明.html"
@@ -29,8 +30,8 @@ cat > "$app_path/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>AutoDisplay</string>
 <key>CFBundleDisplayName</key><string>AutoDisplay</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>0.1.1</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>10</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
@@ -38,5 +39,12 @@ cat > "$app_path/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - --identifier local.autodisplay "$app_path"
+if [[ -n "${AUTODISPLAY_SIGN_IDENTITY+x}" ]]; then
+  sign_identity="$AUTODISPLAY_SIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"AutoDisplay Local"'; then
+  sign_identity="AutoDisplay Local"
+else
+  sign_identity="-"
+fi
+codesign --force --sign "$sign_identity" --identifier local.autodisplay "$app_path"
 print -r -- "$app_path"
