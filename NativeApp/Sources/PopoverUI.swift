@@ -77,12 +77,12 @@ struct PopoverSnapshot: Equatable {
     }
 }
 
-private enum GlassSurfaceStyle {
+enum GlassSurfaceStyle {
     case regular
     case clear
 }
 
-private func makeGlassContainer(
+func makeGlassContainer(
     cornerRadius: CGFloat,
     style: GlassSurfaceStyle,
     interactive: Bool,
@@ -117,7 +117,7 @@ private func makeGlassContainer(
     }
 }
 
-private final class AppearanceObservingView: NSView {
+final class AppearanceObservingView: NSView {
     var onAppearanceChange: (() -> Void)?
 
     override func viewDidChangeEffectiveAppearance() {
@@ -862,7 +862,7 @@ final class DisplayPopoverController: NSViewController {
         primary.textColor = .labelColor
         primary.lineBreakMode = .byTruncatingTail
 
-        let secondary = NSTextField(labelWithString: "更新后若已勾选，请先点“−”移除旧项再添加")
+        let secondary = NSTextField(labelWithString: "点右侧去开启，将应用图标直接拖入列表即可")
         secondary.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
         secondary.textColor = .secondaryLabelColor
         secondary.lineBreakMode = .byTruncatingTail

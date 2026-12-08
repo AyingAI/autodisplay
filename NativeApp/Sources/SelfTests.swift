@@ -386,4 +386,19 @@ private func runPopoverSelfTests(check: (Bool, String) -> Void) {
 
     controller.apply(base)
     check(lastSize.height == normalHeight, "clearing banners collapses height back to normal")
+
+    // AccessibilityGuideController & DraggableAppIconView
+    let dragView = DraggableAppIconView()
+    check(!dragView.mouseDownCanMoveWindow, "draggable app icon must not drag the window")
+    let guideController = AccessibilityGuideController()
+    _ = guideController.view
+    guideController.setTrusted(false)
+    guideController.view.layoutSubtreeIfNeeded()
+    let guideSize = guideController.view.fittingSize
+    check(guideSize.width == AccessibilityGuideController.guideWidth && (240...380).contains(guideSize.height),
+          "accessibility guide fits cleanly (\(guideSize.width)x\(guideSize.height))")
+    guideController.setTrusted(true)
+    guideController.view.layoutSubtreeIfNeeded()
+    check(guideController.view.fittingSize.width == AccessibilityGuideController.guideWidth,
+          "accessibility guide preserves width when granted")
 }

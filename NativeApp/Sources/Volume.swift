@@ -342,12 +342,14 @@ final class MediaKeyTap {
 
     static var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
 
-    static func requestAccessibilityPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+    static func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    static func requestAccessibilityPermission() {
+        openAccessibilitySettings()
     }
 
     static func decodeMediaKey(

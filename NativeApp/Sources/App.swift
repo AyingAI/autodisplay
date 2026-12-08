@@ -14,6 +14,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
     private let audioMonitor = AudioOutputMonitor()
     private let mediaKeyTap = MediaKeyTap()
     private let volumeHUD = VolumeHUD()
+    private let accessibilityGuide = AccessibilityGuideWindow()
     private let controlPanel = DisplayControlPanel()
     private var popoverController: DisplayPopoverController { controlPanel.controller }
     private let hardwareQueue = DispatchQueue(label: "local.autodisplay.hardware")
@@ -437,7 +438,9 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
         if accessibilityGranted {
-            info("辅助功能权限：已开启")
+            let guideItem = NSMenuItem(title: "辅助功能权限：已开启（拖拽引导…）", action: #selector(openAccessibilityGuidePreview), keyEquivalent: "")
+            guideItem.target = self
+            menu.addItem(guideItem)
         } else {
             let grant = NSMenuItem(title: "开启辅助功能权限…", action: #selector(requestAccessibility), keyEquivalent: "")
             grant.target = self
@@ -565,7 +568,20 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func requestAccessibility() {
-        MediaKeyTap.requestAccessibilityPermission()
+        MediaKeyTap.openAccessibilitySettings()
+        accessibilityGuide.show(alreadyTrusted: MediaKeyTap.isAccessibilityTrusted) { [weak self] in
+            guard let self else { return }
+            _ = self.syncMediaKeyTap()
+            self.refreshUI()
+        }
+    }
+
+    @objc private func openAccessibilityGuidePreview() {
+        accessibilityGuide.show(alreadyTrusted: MediaKeyTap.isAccessibilityTrusted) { [weak self] in
+            guard let self else { return }
+            _ = self.syncMediaKeyTap()
+            self.refreshUI()
+        }
     }
 
     private func handleMediaKey(_ key: MediaVolumeKey, fine: Bool) {
@@ -691,6 +707,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
         terminating = true; timer?.invalidate(); bridge.stop()
         removePopoverMonitors()
         if controlPanel.isVisible { controlPanel.close(animated: false) }
+        accessibilityGuide.close()
         mediaKeyTap.stop(); audioMonitor.stop()
         volumeDebounceTimer?.invalidate(); volumeDebounceTimer = nil
         volumeHUD.hide()
