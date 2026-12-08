@@ -204,9 +204,11 @@ final class AudioOutputMonitor {
     static func isTargetMonitorAudio(_ info: AudioDeviceInfo) -> Bool {
         let validTransport = info.transport == kAudioDeviceTransportTypeDisplayPort ||
                              info.transport == kAudioDeviceTransportTypeHDMI
-        let matchesDevice = info.name.localizedCaseInsensitiveContains("LS27A600U") ||
-                            info.uid.uppercased().hasPrefix("4C2D7471")
-        return validTransport && !info.hasSettableVolume && matchesDevice
+        let matchesName = !TargetDisplayProfile.audioDeviceNameKeyword.isEmpty &&
+                          info.name.localizedCaseInsensitiveContains(TargetDisplayProfile.audioDeviceNameKeyword)
+        let matchesUID = !TargetDisplayProfile.audioDeviceUIDPrefix.isEmpty &&
+                         info.uid.uppercased().hasPrefix(TargetDisplayProfile.audioDeviceUIDPrefix.uppercased())
+        return validTransport && !info.hasSettableVolume && (matchesName || matchesUID)
     }
 
     func start() {

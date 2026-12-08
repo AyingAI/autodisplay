@@ -19,6 +19,23 @@ enum DisplayError: LocalizedError {
     }
 }
 
+/// Monitor-specific hardware profile.
+/// AutoDisplay is NOT plug-and-play for unverified monitors. Before changing
+/// these values, follow `docs/adapting-with-codex.md` to probe and test your
+/// own monitor's DDC/CI and CoreAudio behavior.
+enum TargetDisplayProfile {
+    static let displayName = "LS27A600U"
+    static let fullDisplayName = "三星 LS27A600U"
+    static let vendorNumber: UInt32 = 19501
+    static let modelNumber: UInt32 = 29044
+    static let audioDeviceNameKeyword = "LS27A600U"
+    static let audioDeviceUIDPrefix = "4C2D7471"
+    static let brightnessMax = 100
+    static let volumeMax = 100
+    static let muteRawValue = 1
+    static let unmuteRawValue = 2
+}
+
 struct TargetDisplay {
     let id: CGDirectDisplayID
     let bounds: CGRect
@@ -28,7 +45,8 @@ struct TargetDisplay {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(32, &ids, &count) == .success else { return nil }
         let matches = ids.prefix(Int(count)).filter {
-            CGDisplayVendorNumber($0) == 19501 && CGDisplayModelNumber($0) == 29044
+            CGDisplayVendorNumber($0) == TargetDisplayProfile.vendorNumber &&
+            CGDisplayModelNumber($0) == TargetDisplayProfile.modelNumber
         }
         guard matches.count == 1, let id = matches.first else { return nil }
         return TargetDisplay(id: id, bounds: CGDisplayBounds(id))
@@ -38,7 +56,7 @@ struct TargetDisplay {
 final class DisplayDDC {
     private func withService<T>(_ action: (CFTypeRef) throws -> T) throws -> T {
         guard TargetDisplay.connected() != nil else {
-            throw DisplayError.unavailable("未找到三星 LS27A600U")
+            throw DisplayError.unavailable("未找到\(TargetDisplayProfile.fullDisplayName)")
         }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault,
@@ -120,8 +138,9 @@ final class DisplayDDC {
     }
 
     func brightness() throws -> Int {
-        try withService {
-            try queryVCP($0, code: 0x10, expectedMax: 100, validRange: 0...100,
+        let maxVal = TargetDisplayProfile.brightnessMax
+        return try withService {
+            try queryVCP($0, code: 0x10, expectedMax: maxVal, validRange: 0...maxVal,
                          errorMessage: "显示器没有返回有效的亮度值")
         }
     }
@@ -130,74 +149,84 @@ final class DisplayDDC {
     // VCP 0x62 (audio speaker volume), and VCP 0x8D (audio mute).
     // There are no HDR, preset, timing, input, reset or power setters.
     func setBrightness(_ value: Int) throws {
-        guard (0...100).contains(value) else {
+        let maxVal = TargetDisplayProfile.brightnessMax
+        guard (0...maxVal).contains(value) else {
             throw DisplayError.unavailable("亮度值超出范围")
         }
         try withService { service in
-            try writeVCP(service, code: 0x10, value: value, expectedMax: 100, validRange: 0...100,
+            try writeVCP(service, code: 0x10, value: value, expectedMax: maxVal, validRange: 0...maxVal,
                          writeError: "亮度指令发送失败", confirmError: "亮度指令尚未得到显示器确认")
         }
     }
 
     private func queryVolume(_ service: CFTypeRef) throws -> Int {
-        try queryVCP(service, code: 0x62, expectedMax: 100, validRange: 0...100,
-                     errorMessage: "显示器没有返回有效的音量值")
+        let maxVal = TargetDisplayProfile.volumeMax
+        return try queryVCP(service, code: 0x62, expectedMax: maxVal, validRange: 0...maxVal,
+                            errorMessage: "显示器没有返回有效的音量值")
     }
 
     private func queryMuteRaw(_ service: CFTypeRef) throws -> Int {
-        try queryVCP(service, code: 0x8D, expectedMax: 2, validRange: 1...2,
-                     errorMessage: "显示器没有返回有效的静音状态")
+        let low = min(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
+        let high = max(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
+        return try queryVCP(service, code: 0x8D, expectedMax: high, validRange: low...high,
+                            errorMessage: "显示器没有返回有效的静音状态")
     }
 
     func volumeState() throws -> VolumeState {
         try withService { service in
             let level = try queryVolume(service)
-            let muted = try queryMuteRaw(service) == 1
+            let muted = try queryMuteRaw(service) == TargetDisplayProfile.muteRawValue
             return VolumeState(level: level, muted: muted)
         }
     }
 
     func setVolume(_ value: Int) throws {
-        guard (0...100).contains(value) else {
+        let maxVal = TargetDisplayProfile.volumeMax
+        guard (0...maxVal).contains(value) else {
             throw DisplayError.unavailable("音量值超出范围")
         }
         try withService { service in
-            try writeVCP(service, code: 0x62, value: value, expectedMax: 100, validRange: 0...100,
+            try writeVCP(service, code: 0x62, value: value, expectedMax: maxVal, validRange: 0...maxVal,
                          writeError: "音量指令发送失败", confirmError: "音量指令尚未得到显示器确认")
         }
     }
 
     func setMuted(_ muted: Bool) throws {
-        let raw = muted ? 1 : 2
+        let raw = muted ? TargetDisplayProfile.muteRawValue : TargetDisplayProfile.unmuteRawValue
+        let low = min(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
+        let high = max(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
         try withService { service in
-            try writeVCP(service, code: 0x8D, value: raw, expectedMax: 2, validRange: 1...2,
+            try writeVCP(service, code: 0x8D, value: raw, expectedMax: high, validRange: low...high,
                          writeError: "静音指令发送失败", confirmError: "静音指令尚未得到显示器确认")
         }
     }
 
     func applyVolume(level: Int?, muted: Bool?) throws -> VolumeState {
-        if let level, !(0...100).contains(level) {
+        let volMax = TargetDisplayProfile.volumeMax
+        let low = min(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
+        let high = max(TargetDisplayProfile.muteRawValue, TargetDisplayProfile.unmuteRawValue)
+        if let level, !(0...volMax).contains(level) {
             throw DisplayError.unavailable("音量值超出范围")
         }
         return try withService { service in
             // Write volume before mute=true because LS27A600U auto-unmutes (0x8D -> 2)
             // whenever VCP 0x62 is written.
             if let level {
-                try writeVCP(service, code: 0x62, value: level, expectedMax: 100, validRange: 0...100,
+                try writeVCP(service, code: 0x62, value: level, expectedMax: volMax, validRange: 0...volMax,
                              writeError: "音量指令发送失败", confirmError: "音量指令尚未得到显示器确认")
             }
             let confirmedMuted: Bool
             if let muted {
-                let targetRaw = muted ? 1 : 2
-                if !muted, level != nil, (try? queryMuteRaw(service)) == 2 {
+                let targetRaw = muted ? TargetDisplayProfile.muteRawValue : TargetDisplayProfile.unmuteRawValue
+                if !muted, level != nil, (try? queryMuteRaw(service)) == TargetDisplayProfile.unmuteRawValue {
                     confirmedMuted = false
                 } else {
-                    try writeVCP(service, code: 0x8D, value: targetRaw, expectedMax: 2, validRange: 1...2,
+                    try writeVCP(service, code: 0x8D, value: targetRaw, expectedMax: high, validRange: low...high,
                                  writeError: "静音指令发送失败", confirmError: "静音指令尚未得到显示器确认")
                     confirmedMuted = muted
                 }
             } else {
-                confirmedMuted = try queryMuteRaw(service) == 1
+                confirmedMuted = try queryMuteRaw(service) == TargetDisplayProfile.muteRawValue
             }
             let confirmedLevel: Int
             if let level {

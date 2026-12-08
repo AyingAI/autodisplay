@@ -14,7 +14,9 @@
 **AutoDisplay** 是一个常驻在菜单栏的小工具，用原生的 DDC/CI 硬件通信把这两件事一起解决了：全屏看视频时自动把显示器调亮到 100%，退出全屏立刻回到你原本的日常亮度；同时在菜单栏和键盘音量键上直接接管显示器的硬件音量与静音，用起来就像 Mac 自带屏幕一样顺手。
 
 > [!IMPORTANT]
-> **当前已实测适配型号**：Apple Silicon Mac + **三星 LS27A600U**（厂商编号 `19501`、型号编号 `29044`）。不同显示器、线缆、转接器和输入口的 DDC 行为差异很大，**其他型号请先读[用 Codex 适配自己的显示器](docs/adapting-with-codex.md)**，先只读探测与单次试验，再开启自动化。
+> **开源必读 · 非开箱即用通用软件**：显示器之间差异很大，程序内置了型号识别保护——**默认仅适配 Apple Silicon Mac + 三星 LS27A600U**（厂商 `19501`、型号 `29044`）。
+> - 如果你用的是**其他型号显示器**：直接下载成品包会提示“未找到三星 LS27A600U”并拒绝写入硬件，**请先克隆源码并按 [用 Codex 适配自己的显示器](docs/adapting-with-codex.md) 完成探测、试验和代码适配后再编译使用**。
+> - 如果你正好使用**同款三星 LS27A600U**：可以直接下载 Release 或源码编译体验。
 
 ---
 
@@ -33,45 +35,47 @@
 
 ---
 
-## 安装与使用
+## 安装与适配
 
-### 方式一：下载预编译版本（Apple Silicon Mac，macOS 13+）
+### 情况一：你使用的是其他型号显示器（大多数开源用户）
 
-1. 前往 [GitHub Releases](https://github.com/AyingAI/autodisplay/releases) 下载 `AutoDisplay-v0.2.0-macOS-arm64.zip` 并解压。
-2. 将 `AutoDisplay.app` 拖入「应用程序」文件夹并打开。
-   - **首次打开提示**：压缩包使用本机临时签名且未经过 Apple 公证；如系统提示无法验证开发者，可右键点击应用选择「打开」，或在终端执行 `xattr -cr /Applications/AutoDisplay.app` 后再打开。
-3. **打开应用即开启全屏自动调亮**：如果使用的不是三星 LS27A600U，请先参考下方源码验证流程完成硬件测试。
+不要直接运行 Release 压缩包，请按以下顺序为你的显示器完成一次适配（也可以直接把 [适配提示词](docs/adapting-with-codex.md#可直接交给-codex-的提示词) 交给 Codex / AI 编程助手协助完成）：
 
-### 方式二：从源码构建与本地测试
+1. **克隆仓库并准备环境**（需要 Apple Silicon Mac 与 Xcode Command Line Tools；可选 Node.js / Python 3 用于探测与测试）：
+   ```sh
+   git clone https://github.com/AyingAI/autodisplay.git
+   cd autodisplay
+   ```
+2. **只读识别你的显示器与音频设备**：
+   ```sh
+   swift tools/display_info.swift
+   swift tools/audio_info.swift
+   python3 tools/ddc_probe.py --feature 0x10 --feature 0x62 --feature 0x8d --capabilities
+   ```
+3. **做一次可自动恢复的写入试验**（确认画面亮度与实际声音确实受控，且能准确还原）：
+   ```sh
+   python3 tools/ddc_brightness_trial.py --brightness 40 --hold-seconds 5 --report local/brightness-trial.json
+   python3 tools/ddc_volume_trial.py --volume 60 --hold-seconds 3 --test-mute --report local/volume-trial.json
+   ```
+4. **更新型号配置并本地构建**：打开 [DDC.swift](NativeApp/Sources/DDC.swift) 修改顶部的 `TargetDisplayProfile`（以及按需调整 `Volume.swift`），然后构建并验证：
+   ```sh
+   zsh scripts/build.zsh
+   build/AutoDisplay.app/Contents/MacOS/AutoDisplay --self-test
+   node tests/browser-activity.test.mjs
+   build/AutoDisplay.app/Contents/MacOS/AutoDisplay --probe-ddc
+   open build/AutoDisplay.app
+   ```
 
-需要 Apple Silicon Mac 与 Xcode Command Line Tools（提供 `swiftc`）。Node.js 仅用于运行浏览器逻辑测试，Python 3 仅用于可选的 DDC 硬件探测工具；运行菜单栏应用本身没有任何外部依赖。
+> 详细步骤与排障见 [用 Codex 适配自己的显示器](docs/adapting-with-codex.md)。
 
-```sh
-git clone https://github.com/AyingAI/autodisplay.git
-cd autodisplay
-zsh scripts/build.zsh
-```
+### 情况二：你正好是同款三星 LS27A600U 用户
 
-先运行不触碰硬件的逻辑与界面测试：
+可以直接前往 [GitHub Releases](https://github.com/AyingAI/autodisplay/releases) 下载 `AutoDisplay-v0.2.0-macOS-arm64.zip` 解压后拖入「应用程序」打开（也可自行运行 `zsh scripts/build.zsh` 从源码构建）。
 
-```sh
-build/AutoDisplay.app/Contents/MacOS/AutoDisplay --self-test
-node tests/browser-activity.test.mjs
-```
+- **首次打开提示**：预编译包使用临时签名且未经过 Apple 公证；如系统拦截，右键应用选择「打开」，或在终端执行 `xattr -cr /Applications/AutoDisplay.app` 后再打开。
+- **打开即启用自动化**：若未连接目标显示器或同时连接了多块外接 DDC 屏，应用会主动停止写入，避免误操作。
 
-对已适配的显示器，可先做一次只读 DDC 探测（确认亮度、音量、静音可读）：
-
-```sh
-build/AutoDisplay.app/Contents/MacOS/AutoDisplay --probe-ddc
-```
-
-确认无误后再打开应用：
-
-```sh
-open build/AutoDisplay.app
-```
-
-#### 开启键盘音量键的小提示（辅助功能权限）
+### 开启键盘音量键的小提示（辅助功能权限）
 
 - 纯亮度自动化和菜单栏滑块**不需要任何系统权限**。
 - 如果需要使用键盘上的 `F10 / F11 / F12` 控制显示器音量，需在 **系统设置 → 隐私与安全性 → 辅助功能** 中允许 `AutoDisplay`。
@@ -140,7 +144,7 @@ open build/AutoDisplay.app
 NativeApp/Sources/       菜单栏应用、DDC 通信、全屏检测、音量控制、液态玻璃面板与自检
 NativeApp/Resources/     应用图标、图标提示词、内置使用说明 HTML
 BrowserExtension/        Manifest V3 网页视频状态检测扩展与本机配对页
-tools/                   显示器信息读取、只读 DDC 探测、可恢复亮度/音量试验脚本
+tools/                   显示器/音频设备只读识别、DDC 探测、可恢复亮度/音量试验脚本
 tests/                   浏览器视频活动选择逻辑单元测试
 scripts/build.zsh        原生应用编译、图标打包与自动代码签名脚本
 docs/                    设备适配指南、DDC 调查结论、开源范围说明

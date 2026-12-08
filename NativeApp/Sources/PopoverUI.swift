@@ -691,7 +691,7 @@ final class DisplayPopoverController: NSViewController {
 
     private let contentHost = AppearanceObservingView()
     private let stackView = NSStackView()
-    private let titleLabel = NSTextField(labelWithString: "LS27A600U")
+    private let titleLabel = NSTextField(labelWithString: TargetDisplayProfile.displayName)
     private let badgeContainer = NSView()
     private let badgeDot = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
