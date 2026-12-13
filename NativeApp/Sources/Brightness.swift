@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 protocol BrightnessHardware {
@@ -27,6 +28,15 @@ final class BrightnessController {
     func prepare(forceRestore: Bool = false) throws -> Int {
         if restorePending || forceRestore { return try restoreDaily() }
         return try display.brightness()
+    }
+
+    func verifyDaily() throws -> Int {
+        let current = try display.brightness()
+        let expected = dailyBrightness
+        if restorePending || current != expected {
+            return try restoreDaily()
+        }
+        return current
     }
 
     func applyMovie(_ movie: Bool) throws -> Int {
@@ -80,6 +90,7 @@ struct BrightnessAutomation {
     enum Action: Equatable { case recover, movie(Bool) }
 
     private(set) var suspended = false
+    private(set) var displayConnected = true
     private(set) var needsRecovery = true
     private(set) var restoringAfterWake = false
     private(set) var generation = 0
@@ -99,6 +110,26 @@ struct BrightnessAutomation {
         generation += 1
     }
 
+    mutating func displayDisconnected() {
+        displayConnected = false
+        needsRecovery = true
+        restoringAfterWake = true
+        manualOverride = false
+        generation += 1
+    }
+
+    mutating func displayReconnected() {
+        displayConnected = true
+        needsRecovery = true
+        restoringAfterWake = true
+        manualOverride = false
+        generation += 1
+    }
+
+    mutating func setDisplayConnected(_ connected: Bool) {
+        displayConnected = connected
+    }
+
     mutating func recovered(generation completedGeneration: Int) {
         // A wake notification during an in-flight operation must not be lost.
         if completedGeneration == generation {
@@ -114,12 +145,49 @@ struct BrightnessAutomation {
     }
 
     func nextAction(desiredMovie: Bool, movie: Bool, restorePending: Bool) -> Action? {
-        guard !suspended else { return nil }
+        guard !suspended, displayConnected else { return nil }
         // Restore before considering fullscreen, even if the old movie flag
         // still matches. Failed recovery stays here until the monitor responds.
         if needsRecovery { return .recover }
         let target = desiredMovie && !manualOverride
         if target != movie || (restorePending && !target) { return .movie(target) }
         return nil
+    }
+}
+
+enum DisplayReconfigEvent: Equatable {
+    case none
+    case disconnected
+    case reconnected(CGDirectDisplayID)
+    case delayRecovery
+}
+
+enum DisplayReconfigPolicy {
+    static func evaluate(
+        eventDisplay: CGDirectDisplayID,
+        flags: CGDisplayChangeSummaryFlags,
+        previousTargetID: CGDirectDisplayID?,
+        currentTargetID: CGDirectDisplayID?,
+        recoveringAfterWakeOrReconnect: Bool
+    ) -> DisplayReconfigEvent {
+        let wasConnected = previousTargetID != nil
+        let isTrackedDisplay = (eventDisplay == previousTargetID) || (eventDisplay == currentTargetID)
+        let removedOrDisabled = isTrackedDisplay && !flags.isDisjoint(with: [.removeFlag, .disabledFlag])
+
+        guard let currentID = currentTargetID else {
+            return (wasConnected || removedOrDisabled) ? .disconnected : .none
+        }
+
+        let isTargetEvent = (eventDisplay == currentID)
+        let addedOrEnabled = isTargetEvent && !flags.isDisjoint(with: [.addFlag, .enabledFlag])
+        let idChanged = previousTargetID != nil && previousTargetID != currentID
+
+        if !wasConnected || addedOrEnabled || removedOrDisabled || idChanged {
+            return .reconnected(currentID)
+        }
+        if isTargetEvent && recoveringAfterWakeOrReconnect {
+            return .delayRecovery
+        }
+        return .none
     }
 }

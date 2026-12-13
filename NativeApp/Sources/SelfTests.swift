@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import CoreGraphics
 import Foundation
 
 func runSelfTests() {
@@ -160,6 +161,117 @@ private func runBrightnessSelfTests(check: (Bool, String) -> Void) {
     automation.wake()
     check((try? restarted.prepare(forceRestore: automation.restoringAfterWake)) == 30,
           "wake restores directly without depending on an initial brightness read")
+
+    // Physical monitor power-off/on (display hotplug disconnect/reconnect):
+    // 1. Steady daily state (30%, restorePending == false) -> disconnect -> reconnect -> forced restore
+    automation.recovered(generation: automation.generation)
+    check(automation.nextAction(desiredMovie: false, movie: false, restorePending: restarted.restorePending) == nil,
+          "steady daily state requires no action before power-off")
+    automation.displayDisconnected()
+    check(!automation.displayConnected &&
+          automation.nextAction(desiredMovie: true, movie: false, restorePending: false) == nil,
+          "disconnected monitor suspends brightness writes")
+    display.value = 100
+    display.writes.removeAll()
+    automation.displayReconnected()
+    check(automation.displayConnected &&
+          automation.nextAction(desiredMovie: false, movie: false, restorePending: restarted.restorePending) == .recover,
+          "reconnected monitor schedules recovery even when restorePending is false")
+    check((try? restarted.prepare(forceRestore: automation.restoringAfterWake)) == 30 &&
+          display.value == 30 && !restarted.restorePending && display.writes == [30],
+          "reconnected monitor restores daily brightness from 100 back to 30")
+    automation.recovered(generation: automation.generation)
+
+    // 2. Stale in-flight generation does not consume displayReconnected() recovery
+    let staleDisconnectGen = automation.generation
+    automation.displayDisconnected()
+    automation.displayReconnected()
+    automation.recovered(generation: staleDisconnectGen)
+    check(automation.needsRecovery && automation.restoringAfterWake,
+          "stale generation cannot consume reconnect recovery")
+    automation.recovered(generation: automation.generation)
+
+    // 3. sleep() + displayDisconnected() + wake() waits until displayReconnected()
+    automation.sleep()
+    automation.displayDisconnected()
+    automation.wake()
+    check(!automation.suspended && !automation.displayConnected &&
+          automation.nextAction(desiredMovie: false, movie: false, restorePending: false) == nil,
+          "wake with disconnected display waits for reconnect")
+    automation.displayReconnected()
+    check(automation.nextAction(desiredMovie: false, movie: false, restorePending: false) == .recover,
+          "reconnect after wake triggers recovery")
+    automation.recovered(generation: automation.generation)
+
+    // 4. sleep() + displayReconnected() while suspended waits until wake()
+    automation.sleep()
+    automation.displayReconnected()
+    check(automation.suspended &&
+          automation.nextAction(desiredMovie: false, movie: false, restorePending: false) == nil,
+          "reconnect during system sleep stays suspended until wake")
+    automation.wake()
+    check(automation.nextAction(desiredMovie: false, movie: false, restorePending: false) == .recover,
+          "wake after reconnect while sleeping triggers recovery")
+    automation.recovered(generation: automation.generation)
+
+    // 5. manualOverride cleared on displayDisconnected() / displayReconnected()
+    automation.takeManualControl()
+    check(automation.manualOverride, "manualOverride active before disconnect")
+    automation.displayDisconnected()
+    check(!automation.manualOverride, "displayDisconnected clears manualOverride")
+    automation.takeManualControl()
+    automation.displayReconnected()
+    check(!automation.manualOverride, "displayReconnected clears manualOverride")
+    automation.recovered(generation: automation.generation)
+
+    // 6. verifyDaily() checks
+    display.readFailures = 0
+    display.value = 30
+    display.writes.removeAll()
+    check((try? restarted.verifyDaily()) == 30 && display.writes.isEmpty && !restarted.restorePending,
+          "verifyDaily is a no-op read when brightness already matches daily")
+    display.value = 100
+    display.writes.removeAll()
+    check((try? restarted.verifyDaily()) == 30 && display.value == 30 && display.writes == [30] && !restarted.restorePending,
+          "verifyDaily restores daily brightness when monitor drifts back to 100")
+    display.value = 100
+    display.writeFailures = 1
+    check((try? restarted.verifyDaily()) == nil && restarted.restorePending,
+          "failed verifyDaily write retains restorePending marker")
+    check((try? restarted.verifyDaily()) == 30 && !restarted.restorePending,
+          "subsequent verifyDaily clears restorePending after successful write")
+
+    // 7. DisplayReconfigPolicy.evaluate(...) checks
+    let targetID: CGDirectDisplayID = 3
+    let otherID: CGDirectDisplayID = 34
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: targetID, flags: [.removeFlag],
+        previousTargetID: targetID, currentTargetID: nil, recoveringAfterWakeOrReconnect: false
+    ) == .disconnected, "target remove triggers disconnected")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: otherID, flags: [.addFlag],
+        previousTargetID: nil, currentTargetID: nil, recoveringAfterWakeOrReconnect: false
+    ) == .none, "unrelated display event while disconnected is ignored")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: targetID, flags: [.addFlag, .enabledFlag],
+        previousTargetID: nil, currentTargetID: targetID, recoveringAfterWakeOrReconnect: false
+    ) == .reconnected(targetID), "target add/enable after disconnect triggers reconnected")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: otherID, flags: [.disabledFlag],
+        previousTargetID: nil, currentTargetID: targetID, recoveringAfterWakeOrReconnect: false
+    ) == .reconnected(targetID), "virtual display disable coinciding with target appearance triggers reconnected")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: targetID, flags: [.setModeFlag],
+        previousTargetID: targetID, currentTargetID: targetID, recoveringAfterWakeOrReconnect: true
+    ) == .delayRecovery, "target setModeFlag during active recovery delays recovery")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: otherID, flags: [.setModeFlag],
+        previousTargetID: targetID, currentTargetID: targetID, recoveringAfterWakeOrReconnect: false
+    ) == .none, "unrelated display event while steady is ignored")
+    check(DisplayReconfigPolicy.evaluate(
+        eventDisplay: targetID, flags: [.removeFlag, .addFlag],
+        previousTargetID: targetID, currentTargetID: targetID, recoveringAfterWakeOrReconnect: false
+    ) == .reconnected(targetID), "fast remove+reconnect while target stays online triggers reconnected")
 }
 
 private final class TestVolumeHardware: VolumeHardware {

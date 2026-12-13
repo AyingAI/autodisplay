@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import Security
 
@@ -50,6 +51,18 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
     private var outsideClickMonitor: Any?
     private var escapeKeyMonitor: Any?
     private var isShowingMoreMenu = false
+    private var lastConnectedDisplayID: CGDirectDisplayID?
+    private var displayReconfigRegistered = false
+    private var recoveryFailureCount = 0
+    private var postRecoveryCheckTimer: Timer?
+
+    private static let displayReconfigurationCallback: CGDisplayReconfigurationCallBack = { display, flags, userInfo in
+        guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
+        let app = Unmanaged<AutoDisplayApp>.fromOpaque(userInfo).takeUnretainedValue()
+        DispatchQueue.main.async { [weak app] in
+            app?.handleDisplayReconfiguration(display: display, flags: flags)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSLog("AutoDisplay menu bar starting")
@@ -98,6 +111,22 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
         let pollingTimer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(pollingTimer, forMode: .common)
         timer = pollingTimer
+        let initialTarget = TargetDisplay.connected()
+        lastConnectedDisplayID = initialTarget?.id
+        automation.setDisplayConnected(initialTarget != nil)
+        let reconfigStatus = CGDisplayRegisterReconfigurationCallback(
+            AutoDisplayApp.displayReconfigurationCallback,
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+        if reconfigStatus == .success {
+            displayReconfigRegistered = true
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParametersDidChange),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
             workspaceNotifications.addObserver(self, selector: #selector(sleeping), name: name, object: nil)
@@ -106,7 +135,9 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
             workspaceNotifications.addObserver(self, selector: #selector(woke), name: name, object: nil)
         }
         refreshUI()
-        prepareHardware()
+        if initialTarget != nil {
+            prepareHardware()
+        }
     }
 
     private func prepareHardware() {
@@ -121,11 +152,30 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
                 switch result {
                 case .success(let value):
                     self.automation.recovered(generation: generation)
-                    self.movie = false
-                    self.currentBrightness = value
-                    self.hardwareError = nil
-                    if generation == self.automation.generation { self.retryAfter = .distantPast }
-                case .failure(let error): self.hardwareError = error.localizedDescription; self.retryAfter = Date().addingTimeInterval(10)
+                    if generation == self.automation.generation {
+                        self.movie = false
+                        self.currentBrightness = value
+                        self.hardwareError = nil
+                        self.retryAfter = .distantPast
+                        self.recoveryFailureCount = 0
+                        NSLog("AutoDisplay prepared hardware (brightness=%d, forceRestore=%@)", value, forceRestore ? "true" : "false")
+                        if forceRestore {
+                            self.schedulePostRecoveryCheck(expectedGeneration: generation)
+                        }
+                    }
+                case .failure(let error):
+                    if generation == self.automation.generation {
+                        self.hardwareError = error.localizedDescription
+                        NSLog("AutoDisplay prepareHardware failed: %@", error.localizedDescription)
+                        if self.automation.needsRecovery && self.automation.displayConnected {
+                            let delays: [TimeInterval] = [2, 3, 5, 10]
+                            let delay = delays[min(self.recoveryFailureCount, delays.count - 1)]
+                            self.recoveryFailureCount += 1
+                            self.retryAfter = Date().addingTimeInterval(delay)
+                        } else {
+                            self.retryAfter = Date().addingTimeInterval(10)
+                        }
+                    }
                 }
                 switch volResult {
                 case .success(let vol):
@@ -140,8 +190,122 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func schedulePostRecoveryCheck(expectedGeneration: Int) {
+        cancelPostRecoveryCheck()
+        let checkTimer = Timer(timeInterval: 3.5, repeats: false) { [weak self] _ in
+            self?.runPostRecoveryCheck(expectedGeneration: expectedGeneration)
+        }
+        RunLoop.main.add(checkTimer, forMode: .common)
+        postRecoveryCheckTimer = checkTimer
+    }
+
+    private func cancelPostRecoveryCheck() {
+        postRecoveryCheckTimer?.invalidate()
+        postRecoveryCheckTimer = nil
+    }
+
+    private func runPostRecoveryCheck(expectedGeneration: Int) {
+        postRecoveryCheckTimer = nil
+        guard !terminating, !automation.suspended, automation.displayConnected,
+              !automation.needsRecovery, automation.generation == expectedGeneration,
+              !applying, !movie, !desiredMovie, !automation.manualOverride,
+              pendingManualBrightness == nil, TargetDisplay.connected() != nil else { return }
+        applying = true
+        hardwareQueue.async {
+            let result = Result { try self.brightness.verifyDaily() }
+            DispatchQueue.main.async {
+                self.applying = false
+                if expectedGeneration == self.automation.generation {
+                    switch result {
+                    case .success(let value):
+                        if self.currentBrightness != value {
+                            NSLog("AutoDisplay post-recovery verify restored brightness=%d", value)
+                        }
+                        self.currentBrightness = value
+                        self.hardwareError = nil
+                        self.retryAfter = .distantPast
+                    case .failure(let error):
+                        NSLog("AutoDisplay post-recovery verify failed: %@", error.localizedDescription)
+                        self.hardwareError = error.localizedDescription
+                        self.retryAfter = Date().addingTimeInterval(3.0)
+                    }
+                }
+                self.refreshUI()
+                self.tick()
+            }
+        }
+    }
+
+    private func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
+        guard !terminating else { return }
+        let event = DisplayReconfigPolicy.evaluate(
+            eventDisplay: display,
+            flags: flags,
+            previousTargetID: lastConnectedDisplayID,
+            currentTargetID: TargetDisplay.connected()?.id,
+            recoveringAfterWakeOrReconnect: automation.needsRecovery && automation.restoringAfterWake
+        )
+        switch event {
+        case .disconnected:
+            handleDisplayDisconnected()
+        case .reconnected(let displayID):
+            handleDisplayReconnected(displayID: displayID)
+        case .delayRecovery:
+            retryAfter = max(retryAfter, Date().addingTimeInterval(2.0))
+        case .none:
+            break
+        }
+    }
+
+    @objc private func screenParametersDidChange() {
+        guard !terminating else { return }
+        syncDisplayConnectionState()
+    }
+
+    private func syncDisplayConnectionState() {
+        if let target = TargetDisplay.connected() {
+            if lastConnectedDisplayID == nil || lastConnectedDisplayID != target.id {
+                handleDisplayReconnected(displayID: target.id)
+            }
+        } else if lastConnectedDisplayID != nil {
+            handleDisplayDisconnected()
+        }
+    }
+
+    private func handleDisplayDisconnected() {
+        NSLog("AutoDisplay target display disconnected")
+        lastConnectedDisplayID = nil
+        automation.displayDisconnected()
+        cancelPostRecoveryCheck()
+        recoveryFailureCount = 0
+        hardwareError = nil
+        volumeError = nil
+        volumeDebounceTimer?.invalidate()
+        volumeDebounceTimer = nil
+        volumeHUD.hide()
+        resetVideoActivity()
+        refreshUI()
+    }
+
+    private func handleDisplayReconnected(displayID: CGDirectDisplayID) {
+        NSLog("AutoDisplay target display reconnected (id=%u)", displayID)
+        lastConnectedDisplayID = displayID
+        automation.displayReconnected()
+        cancelPostRecoveryCheck()
+        recoveryFailureCount = 0
+        hardwareError = nil
+        resetVideoActivity()
+        retryAfter = Date().addingTimeInterval(2.0)
+        _ = refreshAudioOutput(notify: false)
+        _ = syncMediaKeyTap()
+        refreshUI()
+    }
+
     @objc private func sleeping() {
+        NSLog("AutoDisplay sleeping")
         automation.sleep()
+        cancelPostRecoveryCheck()
+        recoveryFailureCount = 0
         controlPanel.close(animated: false)
         volumeDebounceTimer?.invalidate()
         volumeDebounceTimer = nil
@@ -151,11 +315,18 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
     @objc private func woke() {
         guard !terminating else { return }
+        NSLog("AutoDisplay woke")
+        let target = TargetDisplay.connected()
+        lastConnectedDisplayID = target?.id
         automation.wake()
+        automation.setDisplayConnected(target != nil)
+        cancelPostRecoveryCheck()
+        recoveryFailureCount = 0
         resetVideoActivity()
         // Display-only wake also needs recovery. Give DDC time to come online;
         // tick() keeps retrying if this first attempt fails or a write is busy.
         retryAfter = Date().addingTimeInterval(2)
+        refreshUI()
     }
 
     private func resetVideoActivity() {
@@ -167,6 +338,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
     private func tick() {
         guard !terminating, !automation.suspended else { return }
+        syncDisplayConnectionState()
         let now = Date()
         var candidate = false
         if enabled, let target = TargetDisplay.connected(),
@@ -184,7 +356,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
             desiredMovie = candidate
             automation.updateCandidate(candidate)
         }
-        if !applying, now >= retryAfter {
+        if !applying, automation.displayConnected, now >= retryAfter {
             if let value = pendingManualBrightness {
                 applyManualBrightness(value)
             } else {
@@ -207,6 +379,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
     private func apply(movie targetMovie: Bool) {
         guard !applying, !terminating else { return }
+        cancelPostRecoveryCheck()
         applying = true
         let generation = automation.generation
         refreshUI()
@@ -223,8 +396,10 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
                     self.hardwareError = nil
                     if generation == self.automation.generation { self.retryAfter = .distantPast }
                 case .failure(let error):
-                    self.hardwareError = error.localizedDescription
-                    self.retryAfter = Date().addingTimeInterval(10)
+                    if generation == self.automation.generation {
+                        self.hardwareError = error.localizedDescription
+                        self.retryAfter = Date().addingTimeInterval(10)
+                    }
                 }
                 self.refreshUI()
                 self.tick()
@@ -252,8 +427,10 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
                     self.hardwareError = nil
                     if generation == self.automation.generation { self.retryAfter = .distantPast }
                 case .failure(let error):
-                    self.hardwareError = error.localizedDescription
-                    self.retryAfter = Date().addingTimeInterval(10)
+                    if generation == self.automation.generation {
+                        self.hardwareError = error.localizedDescription
+                        self.retryAfter = Date().addingTimeInterval(10)
+                    }
                 }
                 self.refreshUI()
                 self.tick()
@@ -369,7 +546,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        guard !automation.suspended else { return }
+        guard !automation.suspended, TargetDisplay.connected() != nil else { return }
         let readBrightness = !applying
         let readVolume = !volumeSession.isApplying && !volumeSession.hasPendingWork
         guard readBrightness || readVolume else { return }
@@ -469,6 +646,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
     private func requestManualBrightness(_ value: Int) {
         guard !terminating, !automation.suspended else { return }
+        cancelPostRecoveryCheck()
         automation.takeManualControl()
         pendingManualBrightness = value
         retryAfter = .distantPast
@@ -479,6 +657,7 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
     @objc private func rememberDaily() {
         guard !movie, !applying, !automation.suspended, !automation.needsRecovery,
               !defaults.bool(forKey: "restorePending"), pendingManualBrightness == nil else { return }
+        cancelPostRecoveryCheck()
         applying = true
         refreshUI()
         hardwareQueue.async {
@@ -704,7 +883,20 @@ final class AutoDisplayApp: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
-        terminating = true; timer?.invalidate(); bridge.stop()
+        terminating = true; timer?.invalidate(); cancelPostRecoveryCheck(); bridge.stop()
+        if displayReconfigRegistered {
+            CGDisplayRemoveReconfigurationCallback(
+                AutoDisplayApp.displayReconfigurationCallback,
+                Unmanaged.passUnretained(self).toOpaque()
+            )
+            displayReconfigRegistered = false
+        }
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         removePopoverMonitors()
         if controlPanel.isVisible { controlPanel.close(animated: false) }
         accessibilityGuide.close()
